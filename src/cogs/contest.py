@@ -1993,7 +1993,6 @@ class Contest(commands.Cog):
 
         totals = tally_votes(contest_id=contest_id)
         by_entry = totals["by_entry"]
-        medal_counts = totals["medals"]
         ballots = int(totals["ballots"])
 
         # Acknowledge slash so we can post the public reveal afterwards.
@@ -2039,17 +2038,10 @@ class Contest(commands.Cog):
                 group = point_groups.index(points)
                 if group < len(finish_icons):
                     icon = f"{finish_icons[group]} "
-            awards = medal_counts.get(e["id"], {})
-            award_bits = []
-            for key in ("gold", "silver", "bronze"):
-                n = int(awards.get(key, 0) or 0)
-                if n:
-                    award_bits.append(f"{n} {key}")
-            award = f" · {', '.join(award_bits)}" if award_bits else ""
             pt = "pt" if points == 1 else "pts"
             result_lines.append(
                 f"- {icon}**Entry {letter}**: {link} by {escape_markdown(artist)} "
-                f"— **{points}** {pt}{award}"
+                f"— **{points}** {pt}"
             )
 
         description = "\n".join(result_lines)
