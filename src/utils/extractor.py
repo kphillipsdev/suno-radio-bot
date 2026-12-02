@@ -213,22 +213,31 @@ def extract_song_info(url: str) -> dict:
             info = fetch_suno_song_info(url)
             song_id = info.get("song_id") or song_id
 
-            # If API omitted duration, probe the audio as a last resort
-            if info.get("duration") is None and info.get("url"):
+            # Prefer uploaded local cache (CDN MP3s are locked).
+            if song_id:
                 try:
-                    headers_ff = {
-                        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
-                        "Referer": info.get("suno_url") or "https://suno.com/",
-                        "Accept": "*/*",
-                    }
-                    info["duration"] = _ffprobe_duration(info["url"], headers=headers_ff)
+                    from src.utils.song_cache import cached_path_str
+
+                    local = cached_path_str(song_id)
+                    if local:
+                        info["url"] = local
                 except Exception:
                     pass
-                if info.get("duration") is None:
-                    try:
-                        info["duration"] = _yt_dlp_probe_duration(info["url"])
-                    except Exception:
-                        pass
+
+            # Probe duration only for local files — remote CDN probes just 403.
+            url_for_probe = info.get("url") or ""
+            if (
+                info.get("duration") is None
+                and url_for_probe
+                and (
+                    url_for_probe.startswith("songs/")
+                    or os.path.isfile(url_for_probe)
+                )
+            ):
+                try:
+                    info["duration"] = _ffprobe_duration(url_for_probe)
+                except Exception:
+                    pass
 
             thumbnail = info.get("thumbnail") or info.get("image_url")
             if thumbnail:
@@ -241,8 +250,7 @@ def extract_song_info(url: str) -> dict:
                 except Exception:
                     pass
 
-            # Drop helper-only keys before returning to callers
-            info.pop("song_id", None)
+            # Keep song_id for cache wiring; drop handle-only helper.
             info.pop("handle", None)
             return info
 

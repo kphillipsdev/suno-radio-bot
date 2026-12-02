@@ -531,11 +531,30 @@ async def on_ready():
         print(f"Failed to load Opus: {e}, disabling Opus for raw PCM")
         discord.opus.load_opus(None)
 
-    # Sync slash commands
+    # Sync slash commands per-guild only (instant; avoids global+guild duplicates).
     try:
         tree = bot.tree
-        synced = await tree.sync()
-        print(f"Synced {len(synced)} slash command(s)")
+        # Clear stale global copies once so clients don't show two of each command.
+        try:
+            current_global = await tree.fetch_commands()
+            if current_global:
+                await bot.http.bulk_upsert_global_commands(bot.application_id, [])
+                print(f"Cleared {len(current_global)} global slash command(s)")
+        except Exception as ge:
+            print(f"Could not clear global slash commands: {ge}")
+
+        if not bot.guilds:
+            print("No guilds connected; slash commands not guild-synced yet")
+        for guild in bot.guilds:
+            try:
+                tree.copy_global_to(guild=guild)
+                g_synced = await tree.sync(guild=guild)
+                print(
+                    f"Synced {len(g_synced)} guild slash command(s) to "
+                    f"{guild.id} ({guild.name}): {[c.name for c in g_synced]}"
+                )
+            except Exception as ge:
+                print(f"Failed to sync guild {guild.id}: {ge}")
     except Exception as e:
         print(f"Failed to sync slash commands: {e}")
 

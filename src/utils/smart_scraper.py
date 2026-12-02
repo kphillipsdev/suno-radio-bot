@@ -131,8 +131,20 @@ def clip_to_song_info(data: Dict, *, original_url: Optional[str] = None) -> Dict
             duration = None
 
     audio_url = (data.get("audio_url") or "").strip() or None
-    if not audio_url and song_id:
-        audio_url = f"https://cdn1.suno.ai/{song_id}.mp3"
+    # Suno may return a sentinel "forbidden" URL instead of a public MP3.
+    if audio_url and "forbidden" in audio_url.lower():
+        audio_url = None
+
+    # Prefer a user-uploaded / cached local file when present.
+    if song_id:
+        try:
+            from src.utils.song_cache import cached_path_str
+
+            local = cached_path_str(song_id)
+            if local:
+                audio_url = local
+        except Exception:
+            pass
 
     image_url = data.get("image_large_url") or data.get("image_url")
     thumbnail = image_url
@@ -181,7 +193,9 @@ def fetch_suno_song_info(url: str) -> Dict:
         raise ValueError(f"Suno API returned no data for song {song_id}")
 
     info = clip_to_song_info(data, original_url=url)
-    if not info.get("url"):
+    # Metadata is still useful when the public CDN MP3 is gone; playback
+    # paths must use songs/{id}.mp3 (or fail) rather than requiring audio_url.
+    if not info.get("url") and not info.get("song_id"):
         raise ValueError(f"Suno API response missing audio URL for song {song_id}")
     return info
 

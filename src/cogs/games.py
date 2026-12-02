@@ -1,6 +1,6 @@
 import discord
 import logging
-import re
+import os
 from collections import Counter
 from discord.ext import commands
 import asyncio
@@ -89,24 +89,15 @@ class Games(commands.Cog):
         self.current_games.pop(gid, None)
 
     def _resolve_audio_url(self, source_url: str) -> str | None:
-        """Convert a source_url to a playable CDN audio URL. Returns None if not possible."""
+        """Return a local songs/{uuid}.mp3 path, or None if the track is not cached."""
+        from src.utils.song_cache import cached_path_str, extract_uuid
+
         if not source_url:
             return None
-
-        # Already a CDN link
-        if "cdn" in source_url and source_url.endswith(".mp3"):
-            return source_url
-
-        # Convert suno.com/song/<uuid> page URL to CDN link
-        if "suno.com/song/" in source_url:
-            match = re.search(r"suno\.com/song/([a-f0-9\-]{36})", source_url)
-            if match:
-                uuid = match.group(1)
-                cdn_url = f"https://cdn1.suno.ai/{uuid}.mp3"
-                log.debug("Converted page URL to CDN: %s", cdn_url)
-                return cdn_url
-
-        return None
+        uid = extract_uuid(source_url)
+        if not uid:
+            return None
+        return cached_path_str(uid)
 
     async def _restore_music_after_game(self, ctx) -> None:
         """Reset music cog state and resume playback/autofill after a game ends."""
@@ -220,7 +211,10 @@ class Games(commands.Cog):
 
         if len(valid_songs) < 4:
             self._disarm_game_block(gid)
-            await ctx.send(f"❌ Not enough unique songs with valid data to start a {mode} game! (Need at least 4)")
+            await ctx.send(
+                f"❌ Not enough unique cached songs to start a {mode} game! "
+                "(Need at least 4 tracks already uploaded via `/play` or `/request`.)"
+            )
             return
 
         # Shuffle valid songs to randomize selection and prevent duplicates
@@ -313,23 +307,50 @@ class Games(commands.Cog):
                         pass
 
                 # FFmpeg options with fade in/out and 30s clip starting at 30% in
+                audio_url = correct_song.get('_audio_url')
+                # Prefer local Suno cache when present.
+                try:
+                    from src.utils.song_cache import cached_path_str, extract_uuid
+
+                    uid = extract_uuid(
+                        correct_song.get("source_url")
+                        or correct_song.get("suno_url")
+                        or audio_url
+                    )
+                    if uid:
+                        local = cached_path_str(uid)
+                        if local:
+                            audio_url = local
+                            correct_song["_audio_url"] = local
+                except Exception:
+                    pass
+
+                is_local = bool(
+                    audio_url
+                    and (
+                        audio_url.startswith("songs/")
+                        or (
+                            not audio_url.startswith(("http://", "https://"))
+                            and os.path.isfile(audio_url)
+                        )
+                    )
+                )
+                before = "-nostdin" if is_local else (
+                    "-reconnect 1 -reconnect_streamed 1 -reconnect_delay_max 5 -nostdin"
+                )
                 ffmpeg_opts = {
-                    'before_options': (
-                        '-reconnect 1 -reconnect_streamed 1 -reconnect_delay_max 5 '
-                        '-nostdin'
-                    ),
-                    'options': (
-                        f'-vn -ss {start_time} -t 30 -probesize 10M -analyzeduration 10M '
+                    "before_options": before,
+                    "options": (
+                        f"-vn -ss {start_time} -t 30 -probesize 10M -analyzeduration 10M "
                         '-af "aresample=async=1000:min_hard_comp=0.01:first_pts=0,'
                         'afade=t=in:ss=0:d=1,afade=t=out:st=29:d=1"'
-                    )
+                    ),
                 }
 
                 try:
                     vc.stop()
                     await asyncio.sleep(0.5)
-                    
-                    audio_url = correct_song.get('_audio_url')
+
                     if not audio_url:
                         log.warning("Skipping song with no audio URL: %s", correct_song.get('title'))
                         continue

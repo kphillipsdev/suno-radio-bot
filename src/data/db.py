@@ -260,6 +260,8 @@ def init_db(db_path: Optional[str] = None) -> None:
       contest_id INTEGER NOT NULL,
       entry_id   INTEGER NOT NULL,
       user_id    TEXT NOT NULL,
+      place      INTEGER,
+      points     INTEGER,
       created_at INTEGER DEFAULT (strftime('%s','now')),
       UNIQUE (contest_id, user_id, entry_id),
       FOREIGN KEY (contest_id) REFERENCES contests(id) ON DELETE CASCADE,
@@ -267,6 +269,19 @@ def init_db(db_path: Optional[str] = None) -> None:
     );
     """)
     conn.execute("CREATE INDEX IF NOT EXISTS idx_contest_votes_contest ON contest_votes(contest_id);")
+
+    # Ranking ballots store place (1 = most liked) and points (place 1 is worth
+    # N, last place is worth 1). Older pick-3 rows leave both columns NULL.
+    try:
+        vote_cols = {row["name"] for row in conn.execute("PRAGMA table_info(contest_votes)").fetchall()}
+        if "place" not in vote_cols:
+            conn.execute("ALTER TABLE contest_votes ADD COLUMN place INTEGER;")
+            log.info("[db migration] contest_votes.place added")
+        if "points" not in vote_cols:
+            conn.execute("ALTER TABLE contest_votes ADD COLUMN points INTEGER;")
+            log.info("[db migration] contest_votes.points added")
+    except Exception as e:
+        log.warning("[db migration] contest_votes place/points failed: %s", e)
 
 # ------------------------------
 # Track & Play helpers
@@ -416,6 +431,69 @@ def get_all_guild_tracks(*, guild_id: int | str, limit: int = 1000, include_auto
     import random as _rand
     _rand.shuffle(rows)
     return rows[:int(limit)]
+
+
+def sample_radio_tracks(*, track_ids: list[str], guild_id: int | str, limit: int) -> list[dict]:
+    """Random radio tracks whose ids are in `track_ids`.
+
+    Tracks that have been played in `guild_id` fill the sample first. Each row
+    has track_id, title, artist, source_url, and cover_url.
+    """
+    ids: list[str] = []
+    seen: set[str] = set()
+    for raw in track_ids:
+        tid = (raw or "").strip()
+        if tid and tid not in seen:
+            seen.add(tid)
+            ids.append(tid)
+    if not ids or int(limit) < 1:
+        return []
+
+    conn = get_conn()
+    found: list[dict] = []
+    gid = str(guild_id)
+    for start in range(0, len(ids), 400):
+        chunk = ids[start : start + 400]
+        placeholders = ",".join("?" * len(chunk))
+        rows = conn.execute(
+            f"""
+            SELECT t.id AS track_id, t.title, t.artist, t.source_url, t.cover_url,
+                   EXISTS (
+                       SELECT 1 FROM plays p
+                       WHERE p.track_id = t.id AND p.guild_id = ?
+                   ) AS played_here
+            FROM tracks t
+            WHERE t.id IN ({placeholders})
+              AND t.source_url IS NOT NULL
+              AND TRIM(t.source_url) != ''
+            """,
+            [gid, *chunk],
+        ).fetchall()
+        found.extend(dict(r) for r in rows)
+
+    played = [r for r in found if r.get("played_here")]
+    pool = played if len(played) >= int(limit) else found
+    random.shuffle(pool)
+    out: list[dict] = []
+    chosen: set[str] = set()
+    for row in pool:
+        tid = row["track_id"]
+        if tid in chosen:
+            continue
+        chosen.add(tid)
+        out.append(
+            {
+                "track_id": tid,
+                "title": row.get("title"),
+                "artist": row.get("artist"),
+                "source_url": row.get("source_url"),
+                "cover_url": row.get("cover_url"),
+            }
+        )
+        if len(out) >= int(limit):
+            break
+    return out
+
 
 def like_track(*, track_id: str, guild_id: int | str, user_id: int | str, username: str | None = None) -> int:
     """Add a like (allows multiple likes from same user). Returns total likes for this track in this guild."""
@@ -704,8 +782,8 @@ def prune_likes_and_tracks_for_urls(urls: Iterable[str]) -> dict:
 # Anonymous contests
 # ------------------------------
 
-# A contest is "active" until it reaches the 'closed' status. There should be
-# at most one active contest per guild at any time.
+# A contest is "active" until it reaches the 'closed' status. A guild may have
+# any number open at once; commands tell them apart by name.
 _CONTEST_ACTIVE_STATUSES = ("collecting", "submissions_closed", "playing", "voting")
 
 
@@ -727,22 +805,85 @@ def submissions_are_open(contest: dict) -> bool:
     return _refresh_submissions_state(contest).get("status") == "collecting"
 
 
-def get_active_contest(*, guild_id: int | str) -> Optional[dict]:
-    """Return the most recent non-closed contest for a guild, or None."""
+def list_active_contests(*, guild_id: int | str) -> list[dict]:
+    """Return every non-closed contest for a guild, oldest first."""
     conn = get_conn()
     placeholders = ",".join(["?"] * len(_CONTEST_ACTIVE_STATUSES))
-    row = conn.execute(
+    rows = conn.execute(
         f"""
         SELECT * FROM contests
         WHERE guild_id = ? AND status IN ({placeholders})
-        ORDER BY id DESC
-        LIMIT 1
+        ORDER BY id ASC
         """,
         [str(guild_id), *_CONTEST_ACTIVE_STATUSES],
-    ).fetchone()
-    if not row:
-        return None
-    return _refresh_submissions_state(dict(row))
+    ).fetchall()
+    return [_refresh_submissions_state(dict(r)) for r in rows]
+
+
+def get_active_contest(*, guild_id: int | str) -> Optional[dict]:
+    """Return the most recent non-closed contest for a guild, or None.
+
+    When two are open, prefer resolve_active_contest so the caller picks by name.
+    """
+    contests = list_active_contests(guild_id=guild_id)
+    return contests[-1] if contests else None
+
+
+def resolve_active_contest(*, guild_id: int | str, name: str | None = None) -> dict:
+    """Pick one open contest by name.
+
+    Returns {'contest', 'contests', 'error'}. error is None, 'missing_name'
+    when more than one is open and no name was given, or 'unknown_name'.
+    """
+    contests = list_active_contests(guild_id=guild_id)
+    clean = (name or "").strip()
+    if clean:
+        matches = [
+            c for c in contests
+            if (c.get("name") or "").strip().lower() == clean.lower()
+        ]
+        if len(matches) == 1:
+            return {"contest": matches[0], "contests": contests, "error": None}
+        return {"contest": None, "contests": contests, "error": "unknown_name"}
+    if len(contests) > 1:
+        return {"contest": None, "contests": contests, "error": "missing_name"}
+    if contests:
+        return {"contest": contests[0], "contests": contests, "error": None}
+    return {"contest": None, "contests": contests, "error": None}
+
+
+def contest_song_ids_blocked_from_autofill() -> set[str]:
+    """Song ids the radio autofill must not pick.
+
+    Every entry in an open contest stays off the station so a submission is
+    not heard before the listening party. A song that was not already a radio
+    track when it was submitted stays off after the contest closes too: the
+    MP3 cached for the contest is not station filler. A song someone later
+    requests on the radio (a non-autofill play) is allowed back.
+    """
+    conn = get_conn()
+    rows = conn.execute(
+        """
+        SELECT DISTINCT lower(trim(e.song_id)) AS song_id
+        FROM contest_entries e
+        JOIN contests c ON c.id = e.contest_id
+        LEFT JOIN tracks t ON t.id = e.song_id
+        WHERE e.song_id IS NOT NULL
+          AND trim(e.song_id) != ''
+          AND (
+            c.status != 'closed'
+            OR (
+              (t.id IS NULL OR t.created_at >= e.created_at - 60)
+              AND NOT EXISTS (
+                SELECT 1 FROM plays p
+                WHERE p.track_id = e.song_id
+                  AND COALESCE(p.context, '') != 'autofill'
+              )
+            )
+          )
+        """
+    ).fetchall()
+    return {row["song_id"] for row in rows if row.get("song_id")}
 
 
 def close_due_submissions() -> int:
@@ -1081,24 +1222,141 @@ def toggle_vote(*, contest_id: int, entry_id: int, user_id: int | str, max_votes
     return {"status": "added", "count": int(count) + 1}
 
 
-def tally_votes(*, contest_id: int) -> dict:
-    """Return vote tallies for a contest.
+def get_user_ranking(*, contest_id: int, user_id: int | str) -> list[dict]:
+    """Return this user's saved ranking, most liked first.
 
-    Returns a dict: {
-        'total': total votes cast,
-        'by_entry': { entry_id: count, ... },
-    }
+    Older pick-3 rows have no place or points and are left out.
+    Each item is {'entry_id', 'place', 'points'}.
     """
     conn = get_conn()
     rows = conn.execute(
         """
-        SELECT entry_id, COUNT(*) AS votes
+        SELECT entry_id, place, points
         FROM contest_votes
-        WHERE contest_id = ?
+        WHERE contest_id = ? AND user_id = ? AND place IS NOT NULL AND points IS NOT NULL
+        ORDER BY place ASC
+        """,
+        (int(contest_id), str(user_id)),
+    ).fetchall()
+    return [
+        {"entry_id": int(r["entry_id"]), "place": int(r["place"]), "points": int(r["points"])}
+        for r in rows
+    ]
+
+
+def set_user_ranking(*, contest_id: int, user_id: int | str, ordered_entry_ids: list[int]) -> list[dict]:
+    """Replace a user's ranking. `ordered_entry_ids` is most liked first.
+
+    The list must be exactly the entries this user did not submit, with no
+    duplicates. Points are computed here: 1st is worth N (the length of that
+    list) and each step down is worth one less, so last place is 1.
+
+    Returns the stored rows, most liked first.
+    Raises ValueError when the list is not that exact ranking.
+    """
+    conn = get_conn()
+    cid, uid = int(contest_id), str(user_id)
+    rows = conn.execute(
+        "SELECT id, submitted_by FROM contest_entries WHERE contest_id = ?",
+        (cid,),
+    ).fetchall()
+    own_ids = {
+        int(r["id"])
+        for r in rows
+        if r["submitted_by"] is not None and str(r["submitted_by"]) == uid
+    }
+    eligible = {int(r["id"]) for r in rows if int(r["id"]) not in own_ids}
+
+    ordered: list[int] = []
+    seen: set[int] = set()
+    for raw in ordered_entry_ids:
+        ei = int(raw)
+        if ei in seen:
+            raise ValueError("Ranking has a duplicate song.")
+        seen.add(ei)
+        if ei in own_ids:
+            raise ValueError("You can't rank your own song.")
+        if ei not in eligible:
+            raise ValueError("Ranking includes a song that is not in this contest.")
+        ordered.append(ei)
+    if not eligible:
+        raise ValueError("There is nothing for you to rank.")
+    if set(ordered) != eligible:
+        raise ValueError("Rank every song except your own before saving.")
+
+    n = len(ordered)
+    now = int(time.time())
+    stored: list[dict] = []
+    conn.execute("BEGIN")
+    try:
+        conn.execute(
+            "DELETE FROM contest_votes WHERE contest_id = ? AND user_id = ?",
+            (cid, uid),
+        )
+        for i, ei in enumerate(ordered):
+            place = i + 1
+            points = n - i
+            conn.execute(
+                """
+                INSERT INTO contest_votes
+                    (contest_id, entry_id, user_id, place, points, created_at)
+                VALUES (?, ?, ?, ?, ?, ?)
+                """,
+                (cid, ei, uid, place, points, now),
+            )
+            stored.append({"entry_id": ei, "place": place, "points": points})
+        conn.execute("COMMIT")
+    except Exception:
+        try:
+            conn.execute("ROLLBACK")
+        except Exception as rollback_err:
+            log.warning("[db] ranking rollback failed: %s", rollback_err)
+        raise
+    return stored
+
+
+def tally_votes(*, contest_id: int) -> dict:
+    """Return ranking tallies for a contest.
+
+    Rows without points (older pick-3 votes) add nothing.
+
+    Returns {
+        'ballots': finished rankings,
+        'by_entry': { entry_id: point total },
+        'medals': { entry_id: {'gold', 'silver', 'bronze'} },
+    }
+    """
+    conn = get_conn()
+    cid = int(contest_id)
+    rows = conn.execute(
+        """
+        SELECT entry_id,
+               SUM(points) AS points,
+               SUM(CASE WHEN place = 1 THEN 1 ELSE 0 END) AS gold,
+               SUM(CASE WHEN place = 2 THEN 1 ELSE 0 END) AS silver,
+               SUM(CASE WHEN place = 3 THEN 1 ELSE 0 END) AS bronze
+        FROM contest_votes
+        WHERE contest_id = ? AND points IS NOT NULL
         GROUP BY entry_id
         """,
-        (int(contest_id),),
+        (cid,),
     ).fetchall()
-    by_entry = {int(r["entry_id"]): int(r["votes"]) for r in rows}
-    total = sum(by_entry.values())
-    return {"total": total, "by_entry": by_entry}
+    by_entry: dict[int, int] = {}
+    medals: dict[int, dict[str, int]] = {}
+    for r in rows:
+        eid = int(r["entry_id"])
+        by_entry[eid] = int(r["points"] or 0)
+        medals[eid] = {
+            "gold": int(r["gold"] or 0),
+            "silver": int(r["silver"] or 0),
+            "bronze": int(r["bronze"] or 0),
+        }
+    ballots = conn.execute(
+        """
+        SELECT COUNT(DISTINCT user_id) AS c
+        FROM contest_votes
+        WHERE contest_id = ? AND points IS NOT NULL
+        """,
+        (cid,),
+    ).fetchone()["c"]
+    return {"ballots": int(ballots or 0), "by_entry": by_entry, "medals": medals}

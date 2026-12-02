@@ -195,49 +195,6 @@ class Stats(commands.Cog):
         await interaction.response.send_message(embed=view._build_embed(), view=view)
         view.message = await interaction.original_response()
 
-    @commands.command(name="history", aliases=["h"], help="Show recent radio plays for this server")
-    async def history_bang(self, ctx: commands.Context, limit: int = 50):
-        limit = max(1, min(50, int(limit)))
-        rows = recent_plays(guild_id=ctx.guild.id, limit=limit)
-        if not rows:
-            embed = discord.Embed(
-                title="⏯️ Recent Plays",
-                description="No history yet.",
-                color=EMBED_COLOR_ERROR
-            )
-            await ctx.send(embed=embed)
-            return
-        
-        view = PaginatedHistoryView(rows=rows)
-        await view.send(ctx.channel)
-
-    @commands.command(name="top", help="Top played tracks for this server")
-    async def top_bang(self, ctx: commands.Context, range: str = "week", limit: int = 50):
-        # accept: day/week/month/year/all (case-insensitive)
-        rng = str(range).lower()
-        if rng not in ("day", "week", "month", "year", "all"):
-            rng = "week"
-        limit = max(1, min(25, int(limit)))
-        secs = {
-            "day": 24 * 3600,
-            "week": 7 * 24 * 3600,
-            "month": 30 * 24 * 3600,
-            "year": 365 * 24 * 3600,
-            "all": None,
-        }[rng]
-        rows = top_tracks(guild_id=ctx.guild.id, since_seconds=secs, limit=limit)
-        if not rows:
-            embed = discord.Embed(
-                title=f"✨ Top Tracks ({rng})",
-                description="No plays in that range.",
-                color=EMBED_COLOR_ERROR
-            )
-            await ctx.send(embed=embed)
-            return
-        
-        view = PaginatedTopView(rows=rows, range_label=rng)
-        await view.send(ctx.channel)
-
     @app_commands.checks.has_permissions(administrator=True)
     @app_commands.command(name="history_clear", description="Admin: clear play history")
     @app_commands.describe(scope="What to clear: 'guild' (this server) or 'all' (everything)")
@@ -269,40 +226,6 @@ class Stats(commands.Cog):
                 )
         except Exception as e:
             await interaction.response.send_message(f"❌ Failed to clear history: {e}", ephemeral=True)
-
-    # --- Prefix twin ---
-    @commands.has_permissions(administrator=True)
-    @commands.command(name="history_clear", help="Admin: clear play history. Usage: !history_clear [guild|all]")
-    async def history_clear_bang(self, ctx: commands.Context, scope: str = "guild"):
-        scope = (scope or "guild").lower()
-        conn = get_conn()
-        try:
-            if scope == "guild":
-                cur = conn.execute("DELETE FROM plays WHERE guild_id = ?", (str(ctx.guild.id),))
-                pruned = self._prune_orphan_tracks()
-                await ctx.send(
-                    embed=discord.Embed(
-                        title="✅ History Cleared",
-                        description=f"Removed **{cur.rowcount or 0}** play(s) for this server.\n"
-                                    f"Pruned **{pruned}** orphan track(s).",
-                        color=0x2ecc71
-                    )
-                )
-            elif scope == "all":
-                conn.execute("DELETE FROM plays")
-                pruned = self._prune_orphan_tracks()
-                await ctx.send(
-                    embed=discord.Embed(
-                        title="🧨 All Play History Cleared",
-                        description=f"Removed ALL plays.\n"
-                                    f"Pruned **{pruned}** orphan track(s) (tracks with no plays or likes).",
-                        color=0xe74c3c
-                    )
-                )
-            else:
-                await ctx.send("Invalid scope. Use `guild` or `all`.")
-        except Exception as e:
-            await ctx.send(f"❌ Failed to clear history: {e}")
 
 async def setup(bot: commands.Bot):
     await bot.add_cog(Stats(bot))

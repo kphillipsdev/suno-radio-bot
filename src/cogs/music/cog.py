@@ -24,6 +24,7 @@ from src.utils.playlist_fast_scraper import get_playlist_links_api
 from src.data.db import (
     like_track, unlike_track, get_like_count, get_user_like_count,
     top_liked_for_users, top_liked_for_guild, get_user_liked_tracks_all_guilds, get_conn, recent_plays,
+    contest_song_ids_blocked_from_autofill,
     record_track_failure, record_track_success, get_unhealthy_tracks,
     clear_track_health, prune_likes_and_tracks_for_urls,
 )
@@ -806,12 +807,163 @@ class RadioBot(commands.Cog, name="Music"):
     def _is_autofill_enabled(self, gid: int) -> bool:
         return (
             self._autofill_feature_on
-            and bool(self.auto_play_enabled.get(gid))
+            and bool(self.auto_play_enabled.get(gid, True))
             and (
-                bool(self.auto_playlist_urls.get(gid)) or
                 bool(self.autofill_seed_rows.get(gid))
+                or self._has_local_autofill_songs()
             )
         )
+
+    @staticmethod
+    def _has_local_autofill_songs() -> bool:
+        from src.utils.song_cache import list_cached_uuids
+        return bool(list_cached_uuids())
+
+    @staticmethod
+    def _uuids_from_raw(items: list[dict]) -> set[str]:
+        from src.utils.song_cache import extract_uuid
+
+        ids: set[str] = set()
+        for it in items:
+            uid = extract_uuid(
+                str(it.get("song_id") or it.get("url") or it.get("suno_url") or "")
+            )
+            if uid:
+                ids.add(uid)
+        return ids
+
+    def _contest_blocked_song_ids(self) -> set[str]:
+        """Contest submissions that must not be used as radio filler."""
+        try:
+            return contest_song_ids_blocked_from_autofill()
+        except Exception as e:
+            log.warning("[autofill] contest blocklist failed: %s", e)
+            return set()
+
+    @staticmethod
+    def _raw_song_id(it: dict) -> str | None:
+        from src.utils.song_cache import extract_uuid
+
+        uid = extract_uuid(
+            str(it.get("song_id") or it.get("id") or it.get("url") or it.get("suno_url") or "")
+        )
+        return uid.lower() if uid else None
+
+    def _without_contest_songs(self, items: list[dict], blocked: set[str] | None = None) -> list[dict]:
+        if blocked is None:
+            blocked = self._contest_blocked_song_ids()
+        if not blocked:
+            return items
+        kept: list[dict] = []
+        for it in items:
+            uid = self._raw_song_id(it)
+            if uid and uid in blocked:
+                continue
+            kept.append(it)
+        return kept
+
+    def _strip_blocked_autofill_from_queue(self, gid: int, blocked: set[str] | None = None) -> int:
+        """Drop contest songs already sitting in the autofill portion of the queue."""
+        from src.utils.song_cache import uuid_from_song
+
+        queue = self.queues.get(gid)
+        if not queue:
+            return 0
+        if blocked is None:
+            blocked = self._contest_blocked_song_ids()
+        if not blocked:
+            return 0
+        kept = []
+        removed = 0
+        for track in queue:
+            if track.get("_autofill"):
+                uid = uuid_from_song(track)
+                if uid and uid.lower() in blocked:
+                    removed += 1
+                    continue
+            kept.append(track)
+        if removed:
+            queue.clear()
+            queue.extend(kept)
+            log.info("[autofill] guild %s: removed %s contest song(s) from the queue", gid, removed)
+        return removed
+
+    def _disk_autofill_raw(self, exclude_ids: set[str] | None = None, blocked: set[str] | None = None) -> list[dict]:
+        """Last-resort pool: every valid songs/{uuid}.mp3 not already picked."""
+        from src.utils.song_cache import list_cached_uuids
+
+        exclude = {x.lower() for x in (exclude_ids or set()) if x}
+        if blocked is None:
+            blocked = self._contest_blocked_song_ids()
+        exclude |= blocked
+        items: list[dict] = []
+        for uid in list_cached_uuids():
+            if uid.lower() in exclude:
+                continue
+            suno = f"https://suno.com/song/{uid}"
+            items.append({
+                "url": suno,
+                "suno_url": suno,
+                "song_id": uid,
+                "requested_by_note": "local cache",
+            })
+        random.shuffle(items)
+        return items
+
+    def _pad_autofill_from_disk(self, cleaned_raw: list[dict], blocked: set[str] | None = None) -> list[dict]:
+        """Fill remaining autofill slots from any MP3 already on disk."""
+        if len(cleaned_raw) >= AUTOFILL_MAX_PULL:
+            return cleaned_raw
+        have = self._uuids_from_raw(cleaned_raw)
+        for it in self._disk_autofill_raw(have, blocked=blocked):
+            cleaned_raw.append(it)
+            if len(cleaned_raw) >= AUTOFILL_MAX_PULL:
+                break
+        return cleaned_raw
+
+    @staticmethod
+    def _filter_cached_autofill_raw(items: list[dict]) -> list[dict]:
+        """Keep rows that already have songs/{uuid}.mp3 (drop uncached Suno)."""
+        from src.utils.song_cache import extract_uuid, is_cached, looks_like_suno
+
+        kept: list[dict] = []
+        for it in items:
+            u = str(it.get("url") or it.get("suno_url") or "").strip()
+            if not u:
+                continue
+            uid = extract_uuid(u)
+            if uid:
+                if is_cached(uid):
+                    kept.append(it)
+                continue
+            if looks_like_suno(it) or looks_like_suno(u):
+                continue
+            kept.append(it)
+        return kept
+
+    @staticmethod
+    def _bind_local_suno_paths(tracks: list[dict]) -> list[dict]:
+        """Point playable url at songs/{uuid}.mp3; drop Suno tracks without a file."""
+        from src.utils.song_cache import cached_path_str, looks_like_suno, uuid_from_song
+
+        bound: list[dict] = []
+        for t in tracks:
+            if t.get("_resolve_failed"):
+                continue
+            uid = uuid_from_song(t)
+            if uid:
+                local = cached_path_str(uid)
+                if not local:
+                    continue
+                t["url"] = local
+                t["song_id"] = uid
+                bound.append(t)
+                continue
+            if looks_like_suno(t):
+                continue
+            if t.get("url"):
+                bound.append(t)
+        return bound
 
     def _cancel_autofill_task(self, gid: int):
         task = self.auto_play_tasks.get(gid)
@@ -874,7 +1026,12 @@ class RadioBot(commands.Cog, name="Music"):
         return False
 
     @staticmethod
-    def _build_ffmpeg_options(*, is_hls: bool = False, is_ytdlp: bool = False) -> dict:
+    def _build_ffmpeg_options(
+        *,
+        is_hls: bool = False,
+        is_ytdlp: bool = False,
+        is_local: bool = False,
+    ) -> dict:
         """Build FFmpeg before_options/options dict for the given stream type.
 
         The filter chain pads silence on both ends so Discord's voice client
@@ -900,7 +1057,11 @@ class RadioBot(commands.Cog, name="Music"):
         if OUTRO_APAD_MS > 0:
             af_parts.append(f"apad=pad_dur={OUTRO_APAD_MS}ms")
 
-        if is_hls:
+        if is_local:
+            # Local songs/{uuid}.mp3 — reconnect/rw_timeout are HTTP-only and
+            # make ffmpeg exit immediately with "Option reconnect not found".
+            before = base_before + "-nostdin"
+        elif is_hls:
             # HLS sources benefit from async resample to fix PTS jitter; it
             # must come first in the chain.
             af_parts.insert(0, "aresample=async=1:first_pts=0")
@@ -1239,26 +1400,18 @@ class RadioBot(commands.Cog, name="Music"):
         return not_recent + recently_played
 
     async def _enqueue_autofill_batch(self, ctx, gid: int):
+        blocked = self._contest_blocked_song_ids()
+        self._strip_blocked_autofill_from_queue(gid, blocked)
         liked_raw = await self._get_autofill_liked_raw(ctx, gid)
         random.shuffle(liked_raw)
 
-        url = (self.auto_playlist_urls.get(gid) or "").strip()
         csv_raw: list[dict] = []
-
-        if url:
-            raw_from_url = await asyncio.get_event_loop().run_in_executor(
-                None, lambda: _scrape_playlist_to_tracks(url, limit=AUTOFILL_MAX_PULL)
-            )
-            if raw_from_url:
-                random.shuffle(raw_from_url)
-                csv_raw = raw_from_url
-        else:
-            deduped = self._csv_seed_with_fresh_priority(gid)
-            if deduped:
-                csv_raw = [
-                    {"url": r["url"], "requested_by_note": r.get("requested_by", "")}
-                    for r in deduped
-                ]
+        deduped = self._csv_seed_with_fresh_priority(gid)
+        if deduped:
+            csv_raw = [
+                {"url": r["url"], "requested_by_note": r.get("requested_by", "")}
+                for r in deduped
+            ]
 
         csv_slots = max(1, int(AUTOFILL_MAX_PULL * AUTOFILL_CSV_MIN_RATIO))
         liked_slots = AUTOFILL_MAX_PULL - csv_slots
@@ -1292,9 +1445,6 @@ class RadioBot(commands.Cog, name="Music"):
                         break
 
         random.shuffle(combined_raw)
-        
-        if not combined_raw:
-            return 0
 
         cleaned_raw = []
         for it in combined_raw:
@@ -1306,15 +1456,19 @@ class RadioBot(commands.Cog, name="Music"):
             it["url"] = u
             cleaned_raw.append(it)
 
+        cleaned_raw = self._without_contest_songs(cleaned_raw, blocked)
+        cleaned_raw = self._filter_cached_autofill_raw(cleaned_raw)
+        cleaned_raw = self._pad_autofill_from_disk(cleaned_raw, blocked)
         if not cleaned_raw:
+            log.info("[autofill] guild %s: no cached songs on disk; skipping batch", gid)
             return 0
 
         tracks = await self._resolve_tracks(cleaned_raw, max_workers=RESOLVER_MAX_WORKERS)
         # Don't shuffle here - we've already shuffled separately and want to preserve order (user songs first, then CSV)
 
         valid_tracks = [
-            t for t in tracks
-            if not self._is_unknown_track(t) and not t.get("_resolve_failed")
+            t for t in self._bind_local_suno_paths(tracks)
+            if not self._is_unknown_track(t)
         ]
 
         # Apply recently played guard - move recently played songs to the end
@@ -1518,6 +1672,9 @@ class RadioBot(commands.Cog, name="Music"):
         """
         gid = guild.id
         
+        blocked = self._contest_blocked_song_ids()
+        self._strip_blocked_autofill_from_queue(gid, blocked)
+
         # Check if autofill is enabled
         if not self._is_autofill_enabled(gid):
             return
@@ -1555,24 +1712,15 @@ class RadioBot(commands.Cog, name="Music"):
         liked_raw = liked_raw[:AUTOFILL_MAX_PULL]
         remaining = max(0, AUTOFILL_MAX_PULL - len(liked_raw))
         
-        # Step 2: Fill remaining slots with CSV/URL fallback
+        # Step 2: Fill remaining slots with CSV (playlist scrape is disabled)
         fallback_raw: list[dict] = []
         if remaining > 0:
-            url = (self.auto_playlist_urls.get(gid) or "").strip()
-            if url:
-                raw_from_url = await asyncio.get_event_loop().run_in_executor(
-                    None, lambda: _scrape_playlist_to_tracks(url, limit=AUTOFILL_MAX_PULL)
-                )
-                if raw_from_url:
-                    random.shuffle(raw_from_url)
-                    fallback_raw = raw_from_url[:remaining]
-            else:
-                pick = self._csv_seed_with_fresh_priority(gid)[:remaining]
-                if pick:
-                    fallback_raw = [
-                        {"url": r["url"], "requested_by_note": r.get("requested_by", "")}
-                        for r in pick
-                    ]
+            pick = self._csv_seed_with_fresh_priority(gid)[:remaining]
+            if pick:
+                fallback_raw = [
+                    {"url": r["url"], "requested_by_note": r.get("requested_by", "")}
+                    for r in pick
+                ]
         
         # Step 3: Combine and deduplicate by URL
         seen_urls = set()
@@ -1590,16 +1738,7 @@ class RadioBot(commands.Cog, name="Music"):
                 seen_urls.add(url)
                 combined_raw.append(it)
         
-        if not combined_raw:
-            # No autofill songs available - just keep manual songs
-            # Re-read manual songs to capture any added during async operations
-            manual_songs = [s for s in queue if not s.get("_autofill")]
-            queue.clear()
-            queue.extend(manual_songs)
-            save_data(gid, self.queues, self.playlists, self.user_mappings)
-            return
-        
-        # Step 4: Clean URLs
+        # Step 4: Clean URLs, then pad from any MP3 already on disk
         cleaned_raw = []
         for it in combined_raw:
             u = str(it.get("url") or it.get("suno_url") or "").strip()
@@ -1609,8 +1748,12 @@ class RadioBot(commands.Cog, name="Music"):
                 continue
             it["url"] = u
             cleaned_raw.append(it)
-        
+
+        cleaned_raw = self._without_contest_songs(cleaned_raw, blocked)
+        cleaned_raw = self._filter_cached_autofill_raw(cleaned_raw)
+        cleaned_raw = self._pad_autofill_from_disk(cleaned_raw, blocked)
         if not cleaned_raw:
+            log.info("[autofill] guild %s: no cached songs on disk; keeping manual queue", gid)
             # Re-read manual songs to capture any added during async operations
             manual_songs = [s for s in queue if not s.get("_autofill")]
             queue.clear()
@@ -1622,8 +1765,8 @@ class RadioBot(commands.Cog, name="Music"):
         tracks = await self._resolve_tracks(cleaned_raw, max_workers=RESOLVER_MAX_WORKERS)
         
         valid_tracks = [
-            t for t in tracks
-            if not self._is_unknown_track(t) and not t.get("_resolve_failed")
+            t for t in self._bind_local_suno_paths(tracks)
+            if not self._is_unknown_track(t)
         ]
 
         # Step 7: Mark as autofill and set metadata
@@ -1893,6 +2036,8 @@ class RadioBot(commands.Cog, name="Music"):
                 self.playlists[guild.id] = loaded_playlists[guild.id]
             if guild.id in loaded_user_mappings:
                 self.user_mappings[guild.id] = loaded_user_mappings[guild.id]
+            if self._strip_blocked_autofill_from_queue(guild.id):
+                save_data(guild.id, self.queues, self.playlists, self.user_mappings)
 
             gid = guild.id
             amap = self.user_mappings[gid]
@@ -1909,7 +2054,7 @@ class RadioBot(commands.Cog, name="Music"):
                     self.auto_playlist_urls[gid] = url
                 self.auto_play_enabled[gid] = enabled
 
-                if not url and csv_path:
+                if csv_path:
                     self.autofill_seed_rows[gid] = self._load_autofill_csv(csv_path)
             else:
                 if not isinstance(amap, dict):
@@ -1917,16 +2062,9 @@ class RadioBot(commands.Cog, name="Music"):
                     self.user_mappings[gid] = amap
                 self.auto_play_enabled[gid] = enabled_default
 
-            if not self.auto_playlist_urls.get(gid):
-                if DEFAULT_AUTOFILL_URL:
-                    self.auto_playlist_urls[gid] = DEFAULT_AUTOFILL_URL
-                    amap = self.user_mappings[gid]
-                    amap["autofill"] = {
-                        "url": DEFAULT_AUTOFILL_URL,
-                        "enabled": self.auto_play_enabled.get(gid, enabled_default),
-                    }
-                    save_data(gid, self.queues, self.playlists, self.user_mappings)
-                elif DEFAULT_AUTOFILL_CSV:
+            # Playlist URL scrape is disabled; always seed from CSV when present.
+            if not self.autofill_seed_rows.get(gid):
+                if DEFAULT_AUTOFILL_CSV:
                     rows = self._load_autofill_csv(DEFAULT_AUTOFILL_CSV)
                     if rows:
                         self.autofill_seed_rows[gid] = rows
@@ -1936,6 +2074,11 @@ class RadioBot(commands.Cog, name="Music"):
                             "enabled": self.auto_play_enabled.get(gid, enabled_default),
                         }
                         save_data(gid, self.queues, self.playlists, self.user_mappings)
+            if not self.autofill_seed_rows.get(gid):
+                path = self._resolve_autofill_csv_path(gid)
+                rows = self._load_autofill_csv(path)
+                if rows:
+                    self.autofill_seed_rows[gid] = rows
 
     async def cog_unload(self):
         if self.update_song_activity.is_running():
@@ -2010,13 +2153,34 @@ class RadioBot(commands.Cog, name="Music"):
 
         await self._full_playback_teardown(gid)
 
-    @commands.command(name='play', aliases=['Play', 'p'])
-    async def play(self, ctx, url: str = ""):
+    @commands.hybrid_command(
+        name="play",
+        aliases=["Play", "p"],
+        description="Play a song. For new Suno tracks, upload the MP3 once to cache it.",
+    )
+    @app_commands.describe(
+        url="Song URL (Suno, SoundCloud, …)",
+        file="MP3 of this Suno song (required the first time; Discord file picker)",
+    )
+    async def play(
+        self,
+        ctx: commands.Context,
+        url: str = "",
+        file: discord.Attachment | None = None,
+    ):
         """
-        Plays a song by url (Suno song or playlist URL supported).
+        Plays a song by URL.
+
+        For Suno: public CDN streaming is blocked, so upload the MP3 via `/play`
+        (file picker in the slash popup). It is stored as songs/{uuid}.mp3 and
+        reused for later plays / autofill.
         """
         if await self._check_game_active(ctx):
             return
+
+        is_slash = ctx.interaction is not None
+        if is_slash and not ctx.interaction.response.is_done():
+            await ctx.defer()
 
         if not ctx.voice_client:
             await ctx.invoke(self.join)
@@ -2039,14 +2203,39 @@ class RadioBot(commands.Cog, name="Music"):
         if is_admin:
             remaining_user_slots = ADMIN_UNLIMITED_SLOTS
 
+        # Prefix: allow attaching an MP3 on the same message as !play <url>
+        if file is None:
+            from src.utils.song_cache import attachment_from_message
+            file = attachment_from_message(getattr(ctx, "message", None))
+
         try:
             if not url.strip():
+                if is_slash:
+                    embed = discord.Embed(
+                        title="❌ Missing URL",
+                        description=(
+                            "Provide a song URL.\n\n"
+                            "For Suno: `/play` → paste the link → upload the MP3 "
+                            "(required the first time)."
+                        ),
+                        color=0xff0000,
+                    )
+                    await ctx.send(embed=embed)
+                    return
+
                 with concurrent.futures.ThreadPoolExecutor() as executor:
                     raw_tracks = await asyncio.get_event_loop().run_in_executor(
                         executor, _scrape_playlist_to_tracks, "", 5
                     )
                 if not raw_tracks:
-                    embed = discord.Embed(title="❌ Missing URL", description="Please provide a Suno song or playlist URL.\n\nUsage: `!play <url>`", color=0xff0000)
+                    embed = discord.Embed(
+                        title="❌ Missing URL",
+                        description=(
+                            "Please provide a song URL.\n\n"
+                            "Usage: `!play <url>` or `/play` with link + MP3 for new Suno tracks."
+                        ),
+                        color=0xff0000,
+                    )
                     await ctx.send(embed=embed)
                     return
 
@@ -2094,12 +2283,32 @@ class RadioBot(commands.Cog, name="Music"):
                 )
                 await ctx.send(embed=embed)
             else:
+                from src.utils.song_cache import (
+                    ensure_suno_mp3,
+                    extract_uuid,
+                    looks_like_suno,
+                )
+                from src.utils.smart_scraper import extract_song_id
+
+                suno_id = None
+                local = None
+                if looks_like_suno(url):
+                    suno_id = extract_song_id(url) or extract_uuid(url)
+                    if not suno_id:
+                        raise ValueError(f"Could not extract Suno song id from: {url}")
+                    local = await ensure_suno_mp3(suno_id, file, command_hint="/play")
+
                 song = await asyncio.get_event_loop().run_in_executor(
                     None, extract_song_info, url
                 )
                 if song is None:
                     raise ValueError("Failed to extract song information: extract_song_info returned None")
-                
+
+                if suno_id:
+                    song["url"] = local
+                    song["song_id"] = suno_id
+                    song.setdefault("suno_url", f"https://suno.com/song/{suno_id}")
+
                 # Guard against SoundCloud PRO previews (30 seconds or shorter)
                 if "soundcloud.com" in url.lower():
                     duration = song.get("duration")
@@ -2108,7 +2317,7 @@ class RadioBot(commands.Cog, name="Music"):
                             "This appears to be a SoundCloud PRO preview (30 seconds or shorter). "
                             "The full track is only available to SoundCloud Go+ subscribers"
                         )
-                
+
                 song.setdefault("artist", song.pop("author", None))
 
                 song["requester_id"] = requester_id
@@ -2386,11 +2595,60 @@ class RadioBot(commands.Cog, name="Music"):
                 except Exception as e:
                     log.warning("[play_next] URL refresh failed for %s: %s", song.get("_original_url"), e)
 
+            # Prefer uploaded Suno cache songs/{uuid}.mp3 over locked CDN URLs.
+            try:
+                from src.utils.song_cache import (
+                    cached_path_str,
+                    looks_like_suno,
+                    uuid_from_song,
+                )
+
+                if looks_like_suno(song):
+                    uid = uuid_from_song(song)
+                    if uid:
+                        local = cached_path_str(uid)
+                        if local:
+                            url_val = local
+                            song["url"] = local
+                            log.info(
+                                "[play_next] using local cache %s for %s",
+                                local,
+                                song.get("title", "Unknown")[:50],
+                            )
+                        elif "cdn1.suno.ai" in url_val or "studio-api" in url_val or "forbidden" in url_val:
+                            log.warning(
+                                "[play_next] Suno track %s has no local cache; skipping",
+                                song.get("title", "Unknown")[:50],
+                            )
+                            try:
+                                fail_url = song.get("suno_url") or song.get("url") or uid
+                                record_track_failure(fail_url, reason="missing_local_cache")
+                            except Exception as e:
+                                log.debug("suppressed: %s", e)
+                            if queue and ctx.voice_client:
+                                self.bot.loop.create_task(self.play_next(ctx))
+                            elif ctx.voice_client and self._is_autofill_enabled(gid):
+                                try:
+                                    self._schedule_autofill_if_idle(ctx)
+                                except Exception as e:
+                                    log.debug("suppressed: %s", e)
+                            return
+            except Exception as e:
+                log.debug("[play_next] local cache check failed: %s", e)
+
             # ---- FFmpeg options (latency + stability tuned) ------------------
             is_hls = ".m3u8" in url_val or "/hls" in url_val.lower()
             is_ytdlp_source = bool(song.get("_source"))
+            is_local = (
+                url_val.startswith("songs/")
+                or url_val.startswith("./songs/")
+                or (
+                    not url_val.startswith(("http://", "https://"))
+                    and Path(url_val).is_file()
+                )
+            )
             ffmpeg_options = self._build_ffmpeg_options(
-                is_hls=is_hls, is_ytdlp=is_ytdlp_source
+                is_hls=is_hls, is_ytdlp=is_ytdlp_source, is_local=is_local
             )
 
             try:
@@ -2856,133 +3114,20 @@ class RadioBot(commands.Cog, name="Music"):
         await ctx.send(embed=embed, file=thumb_file) if thumb_file else await ctx.send(embed=embed)
 
     @commands.command(name='playlist', aliases=['pl'])
-    async def playlist(self, ctx, url: str, max_items: int = 200):
+    async def playlist(self, ctx, url: str = "", max_items: int = 200):
         """
-        Enqueue tracks from a Suno playlist/profile/handle in bulk
-        Usage: !playlist https://suno.com/playlist/##"
+        Disabled: Suno playlists can no longer be streamed.
+        Use /play or /request with a song link + MP3 instead.
         """
-        if await self._check_game_active(ctx):
-            return
-
-        is_admin = self._is_admin(ctx.author)
-
-        if not is_admin:
-            max_items = min(max_items, PLAYLIST_MAX_NON_ADMIN)
-
-        if not ctx.voice_client:
-            await ctx.invoke(self.join)
-
-        guild_id = ctx.guild.id
-        queue = self.queues[guild_id]
-
-        self._cancel_autofill_task(guild_id)
-        self._clear_autofill_from_queue(guild_id)
-
-        status_msg = await ctx.send(embed=discord.Embed(
-            title="⏳ Processing Playlist",
-            description="Fetching tracks from Suno, please wait...",
-            color=0xf1c40f
+        await ctx.send(embed=discord.Embed(
+            title="Playlist Disabled",
+            description=(
+                "Suno playlists can no longer be streamed.\n\n"
+                "Use **`/play`** or **`/request`** with a **song link** and **MP3 upload** "
+                "(required the first time a track is not already in `songs/`)."
+            ),
+            color=0xe74c3c,
         ))
-
-        try:
-            async with ctx.typing():
-                loop = asyncio.get_event_loop()
-                raw_tracks = await loop.run_in_executor(
-                    None, lambda: _scrape_playlist_to_tracks(url, limit=max_items)
-                )
-                if not raw_tracks:
-                    await status_msg.delete()
-                    embed = discord.Embed(
-                        title="❌ No Tracks Found",
-                        description="Couldn't find songs on that page.",
-                        color=0xff0000
-                    )
-                    await ctx.send(embed=embed)
-                    return
-
-                intended = len(raw_tracks)
-                allowed, notice = self._enforce_queue_add_limit(
-                    guild_id, intended, bypass=is_admin
-                )
-
-                if allowed <= 0:
-                    await status_msg.delete()
-                    await ctx.send(embed=discord.Embed(
-                        title="🚫 Queue Limit",
-                        description=notice or "Queue limit reached for bulk adds.",
-                        color=0xe74c3c
-                    ))
-                    return
-                if allowed < intended:
-                    raw_tracks = raw_tracks[:allowed]
-
-                tracks = await self._resolve_tracks(raw_tracks, max_workers=RESOLVER_MAX_WORKERS)
-                tracks = [t for t in tracks if not t.get("_resolve_failed")]
-
-                now_ts = int(datetime.datetime.now(datetime.timezone.utc).timestamp())
-
-                # Build set of existing track IDs in queue to check for duplicates
-                existing_track_ids = set()
-                for existing_track in queue:
-                    track_id = _canonical_track_id(existing_track)
-                    if track_id:
-                        existing_track_ids.add(track_id)
-
-                start_pos = len(queue) + 1
-                added_count = 0
-                duplicate_count = 0
-                
-                for t in tracks:
-                    # Check for duplicates
-                    track_id = _canonical_track_id(t)
-                    if track_id and track_id in existing_track_ids:
-                        duplicate_count += 1
-                        continue
-                    
-                    # Add track to queue
-                    t["requester_id"] = ctx.author.id
-                    t["requester_tag"] = str(ctx.author)
-                    t["requester_name"] = ctx.author.display_name
-                    t["requester_mention"] = ctx.author.mention
-                    t["requested_at"] = now_ts
-                    t["_from_playlist"] = True  # optional but nice if you want later filtering
-                    queue.append(t)
-                    added_count += 1
-                    
-                    # Add to existing set to prevent duplicates within the same batch
-                    if track_id:
-                        existing_track_ids.add(track_id)
-
-                end_pos = len(queue)
-                save_data(guild_id, self.queues, self.playlists, self.user_mappings)
-
-                await status_msg.delete()
-
-                desc = f"Added {added_count} tracks!"
-                if duplicate_count > 0:
-                    desc += f" ({duplicate_count} duplicate{'s' if duplicate_count != 1 else ''} skipped)"
-                if end_pos >= start_pos:
-                    desc += f" (positions #{start_pos}–#{end_pos})"
-                if notice:
-                    desc += f"\n\n{notice}"
-
-                embed = discord.Embed(title="➕ Added Playlist", description=desc, color=0x0099ff)
-                await ctx.send(embed=embed)
-
-                if not ctx.voice_client.is_playing():
-                    await self.play_next(ctx)
-
-        except Exception as e:
-            try:
-                await status_msg.delete()
-            except (discord.NotFound, discord.HTTPException):
-                pass
-            embed = discord.Embed(
-                title="❌ Error",
-                description=f"Failed to add playlist: {e}",
-                color=0xff0000
-            )
-            await ctx.send(embed=embed)
 
     @commands.command(name='remove', aliases=['rm'])
     async def remove_from_queue(self, ctx, position: str = ""):
@@ -3131,8 +3276,8 @@ class RadioBot(commands.Cog, name="Music"):
         Unified autofill management. Subcommands:
           !autofill on          – enable autofill
           !autofill off         – disable autofill
-          !autofill set <url>   – set playlist/profile URL
-          !autofill unset       – clear the URL override
+          !autofill set <url>   – disabled (playlist scrape no longer works)
+          !autofill unset       – clear a leftover URL override
           !autofill reload      – reload the CSV seed list
           !autofill status      – show current settings
         """
@@ -3152,28 +3297,15 @@ class RadioBot(commands.Cog, name="Music"):
             await self._autofill_status(ctx)
 
     async def _autofill_set(self, ctx, url: str):
-        if not self._autofill_feature_on:
-            await ctx.send(embed=discord.Embed(title="Feature Disabled", description="Autofill is disabled.", color=0xe74c3c))
-            return
-        gid = ctx.guild.id
-        the_url = url.strip()
-        if not the_url:
-            await ctx.send(embed=discord.Embed(title="❌ Missing URL", description="Usage: `!autofill set <url>`", color=0xe74c3c))
-            return
-        self.auto_playlist_urls[gid] = the_url
-        self.auto_play_enabled[gid] = True
-
-        amap = self.user_mappings[gid]
-        if not isinstance(amap, dict):
-            amap = {}
-            self.user_mappings[gid] = amap
-        amap["autofill"] = {"url": the_url, "enabled": True}
-        save_data(gid, self.queues, self.playlists, self.user_mappings)
-
         await ctx.send(embed=discord.Embed(
-            title="🟢 Autofill Source Set",
-            description=f"Autofill will pull from:\n`{the_url}`\n(Starts **{AUTOFILL_DELAY_SEC}s** after finishing when the queue is empty.)",
-            color=0x2ecc71
+            title="Autofill Set Disabled",
+            description=(
+                "Playlist/profile URLs can no longer be streamed.\n\n"
+                "Idle radio uses **autofill.csv** (via `/request` with a song link "
+                "and MP3) plus liked tracks that are already saved as `songs/{uuid}.mp3`.\n\n"
+                "Use `!autofill unset` to clear a leftover playlist override."
+            ),
+            color=0xe74c3c,
         ))
 
     async def _autofill_on(self, ctx):
@@ -3225,18 +3357,30 @@ class RadioBot(commands.Cog, name="Music"):
 
         url = self.auto_playlist_urls.get(gid)
         csv_rows = self.autofill_seed_rows.get(gid)
-        if url:
-            src_str = url
-        elif csv_rows:
-            src_str = f"CSV ({len(csv_rows)} items)"
+        from src.utils.song_cache import list_cached_uuids
+        disk_n = len(list_cached_uuids())
+        if csv_rows:
+            src_str = (
+                f"CSV ({len(csv_rows)} items from autofill.csv + likes); "
+                f"disk backup: {disk_n} cached MP3(s)"
+            )
         else:
-            src_str = (DEFAULT_AUTOFILL_URL or ("CSV" if DEFAULT_AUTOFILL_CSV else "—"))
+            src_str = (
+                f"CSV empty — using {disk_n} cached MP3(s) on disk as backup "
+                "(add more with `/request` + MP3)"
+            )
+        leftover = ""
+        if url:
+            leftover = (
+                f"\n**Leftover playlist override:** `{url}` "
+                "(ignored; `!autofill set` is disabled — use `!autofill unset` to clear)"
+            )
 
         await ctx.send(embed=discord.Embed(
             title="ℹ️ Autofill Status",
             description=f"**Feature:** {'ON' if self._autofill_feature_on else 'OFF'}\n"
                         f"**State:** {'Enabled' if enabled else 'Disabled'}\n"
-                        f"**Source:** {src_str}\n"
+                        f"**Source:** {src_str}{leftover}\n"
                         f"**Delay:** {AUTOFILL_DELAY_SEC}s",
             color=0x7289DA
         ))
@@ -3389,7 +3533,7 @@ class RadioBot(commands.Cog, name="Music"):
         desc_lines = [
             "Cleared the **autofill URL override**.",
             f"**Enabled:** {'Yes' if enabled_state else 'No'}",
-            "Source will now come from the **CSV** (or `DEFAULT_AUTOFILL_URL` if CSV is not set)."
+            "Source will now come from **autofill.csv** (cached songs only)."
         ]
         await ctx.send(embed=discord.Embed(
             title="🔄 Autofill Source Unset",
@@ -3397,26 +3541,47 @@ class RadioBot(commands.Cog, name="Music"):
             color=0x3498db
         ))
 
-    @commands.hybrid_command(
+    @app_commands.command(
         name="request",
-        aliases=["req"],
         description=f"Add a Suno song to the autofill list (max {REQUEST_MAX_PER_USER} per user, unlimited for admins)"
     )
-    @app_commands.describe(url="A Suno song URL (e.g. https://suno.com/song/...)")
-    async def request(self, ctx: commands.Context, *, url: str = "") -> None:
+    @app_commands.describe(
+        url="A Suno song URL (e.g. https://suno.com/song/...)",
+        file="MP3 of this Suno song (required the first time; Discord file picker)",
+    )
+    @app_commands.guild_only()
+    async def request(
+        self,
+        interaction: discord.Interaction,
+        url: str,
+        file: discord.Attachment | None = None,
+    ) -> None:
         """
         Add a Suno song URL to this server's autofill.csv.
+
+        For new tracks, upload the MP3 once (same as `/play`); it is stored as
+        songs/{uuid}.mp3 and reused by idle radio.
 
         - Limit: REQUEST_MAX_PER_USER per user. Adding past the limit drops
           the oldest of *that user's* entries. Server admins (administrator
           or manage_guild perms) bypass the cap entirely.
         - Duplicates (by Suno song id) don't count toward the limit; the user
           is shown a "already in autofill" message instead.
-        - Slash invocation -> ephemeral list of the user's current slots.
-        - Prefix invocation -> compact public reply (optional channel gate via
-          REQUEST_CHANNEL env var).
+        - Slash-only: ephemeral list of the user's current slots.
         """
-        is_slash = ctx.interaction is not None
+        from src.utils.song_cache import SongCacheError, ensure_suno_mp3
+
+        ctx = await commands.Context.from_interaction(interaction)
+        is_slash = True
+
+        async def _reply_embed(embed: discord.Embed) -> None:
+            if is_slash:
+                if ctx.interaction.response.is_done():
+                    await ctx.interaction.followup.send(embed=embed, ephemeral=True)
+                else:
+                    await ctx.interaction.response.send_message(embed=embed, ephemeral=True)
+            else:
+                await ctx.send(embed=embed)
 
         # Guild check
         if ctx.guild is None:
@@ -3431,23 +3596,6 @@ class RadioBot(commands.Cog, name="Music"):
                 await ctx.send(embed=embed)
             return
 
-        # Channel gate (prefix only)
-        if (
-            not is_slash
-            and REQUEST_CHANNEL_ID
-            and str(ctx.channel.id) != REQUEST_CHANNEL_ID
-        ):
-            try:
-                hint = discord.Embed(
-                    title="Wrong Channel",
-                    description=f"Please use `!request` in <#{REQUEST_CHANNEL_ID}>.",
-                    color=0xe67e22,
-                )
-                await ctx.send(embed=hint, delete_after=10)
-            except Exception as e:
-                log.debug("[request] failed to send channel hint: %s", e)
-            return
-
         gid = ctx.guild.id
         requester_name = ctx.author.display_name
         is_admin = self._is_admin(ctx.author)
@@ -3455,15 +3603,14 @@ class RadioBot(commands.Cog, name="Music"):
         cap_display = "∞" if is_admin else str(REQUEST_MAX_PER_USER)
 
         if not (url or "").strip():
-            embed = discord.Embed(
+            await _reply_embed(discord.Embed(
                 title="❌ Missing URL",
-                description="Usage: `!request <suno song url>`",
+                description=(
+                    "Use `/request` with a Suno song URL and an MP3 upload "
+                    "(required the first time that song is not already in `songs/`)."
+                ),
                 color=0xe74c3c,
-            )
-            if is_slash:
-                await ctx.interaction.response.send_message(embed=embed, ephemeral=True)
-            else:
-                await ctx.send(embed=embed)
+            ))
             return
 
         # Suno URL validation (may HEAD-request for /s/ short links - run in executor)
@@ -3472,27 +3619,33 @@ class RadioBot(commands.Cog, name="Music"):
             None, self._extract_suno_song_id, url
         )
         if not canonical_url or not song_id:
-            embed = discord.Embed(
+            await _reply_embed(discord.Embed(
                 title="❌ Suno Only",
                 description=(
                     "Only Suno song URLs are supported.\n"
                     "Example: `https://suno.com/song/<id>` or `https://suno.com/s/<short>`."
                 ),
                 color=0xe74c3c,
-            )
-            if is_slash:
-                await ctx.interaction.response.send_message(embed=embed, ephemeral=True)
-            else:
-                await ctx.send(embed=embed)
+            ))
             return
 
         # Defer the slash response while we touch disk - keeps Discord happy
-        # if anything (lock, IO) takes a beat.
+        # if anything (lock, IO, MP3 download) takes a beat.
         if is_slash and not ctx.interaction.response.is_done():
             try:
                 await ctx.interaction.response.defer(ephemeral=True, thinking=True)
             except Exception as e:
                 log.debug("[request] defer failed: %s", e)
+
+        try:
+            await ensure_suno_mp3(song_id, file, command_hint="/request")
+        except SongCacheError as e:
+            await _reply_embed(discord.Embed(
+                title="❌ MP3 Required",
+                description=str(e),
+                color=0xe74c3c,
+            ))
+            return
 
         path = self._resolve_autofill_csv_path(gid)
         dropped_oldest_url: str | None = None
@@ -3600,19 +3753,6 @@ class RadioBot(commands.Cog, name="Music"):
                 color=0x2ecc71,
             )
             await ctx.interaction.followup.send(embed=embed, ephemeral=True)
-        else:
-            desc_lines = [f"Added [`song/{song_id[:8]}…`]({canonical_url})"]
-            if slots_line:
-                desc_lines.append(slots_line)
-            if dropped_oldest_url:
-                desc_lines.append(f"_Dropped your oldest to stay under the cap: `{dropped_oldest_url}`_")
-            embed = discord.Embed(
-                title="✅ Request Added",
-                description="\n".join(desc_lines),
-                color=0x2ecc71,
-            )
-            embed.set_footer(text=f"Requested by {requester_name}")
-            await ctx.send(embed=embed)
 
         log.info(
             "[request] guild=%s user=%s admin=%s added song_id=%s (slots=%s/%s, dropped_oldest=%s)",
@@ -3785,15 +3925,16 @@ class RadioBot(commands.Cog, name="Music"):
             except Exception as e:
                 log.debug("[myrequests] could not delete trigger message: %s", e)
 
-    @commands.hybrid_command(
+    @app_commands.command(
         name="myrequests",
-        aliases=["myreq", "mylist"],
         description="List your current autofill songs (admins can target another user with @user)"
     )
     @app_commands.describe(user="(Admins only) show another user's autofill entries")
-    async def myrequests(self, ctx: commands.Context, *, user: discord.Member | None = None) -> None:
+    @app_commands.guild_only()
+    async def myrequests(self, interaction: discord.Interaction, user: discord.Member | None = None) -> None:
         """Show the caller's current autofill.csv entries with indices."""
-        is_slash = ctx.interaction is not None
+        ctx = await commands.Context.from_interaction(interaction)
+        is_slash = True
 
         if ctx.guild is None:
             embed = discord.Embed(
@@ -3876,26 +4017,27 @@ class RadioBot(commands.Cog, name="Music"):
         embed = discord.Embed(title=title, description=desc, color=0x3498db)
         await self._send_private_reply(ctx, embed, is_slash=is_slash)
 
-    @commands.hybrid_command(
+    @app_commands.command(
         name="unrequest",
-        aliases=["unreq"],
         description="Remove one of your autofill songs (by # from /myrequests, by URL, or 'all')"
     )
     @app_commands.describe(
         target="Index from /myrequests, a Suno song URL, or 'all' to remove every one of yours"
     )
-    async def unrequest(self, ctx: commands.Context, *, target: str = "") -> None:
+    @app_commands.guild_only()
+    async def unrequest(self, interaction: discord.Interaction, target: str = "") -> None:
         """Remove a song from the autofill list.
 
         Forms:
-          !unrequest <#>     – remove the Nth entry from your /myrequests list
-          !unrequest <url>   – remove that specific Suno URL (must be yours unless admin)
-          !unrequest all     – remove every one of your autofill entries (button-confirmed)
-          !unrequest         – (no args) show your list with indices
+          /unrequest <#>     – remove the Nth entry from your /myrequests list
+          /unrequest <url>   – remove that specific Suno URL (must be yours unless admin)
+          /unrequest all     – remove every one of your autofill entries (button-confirmed)
+          /unrequest         – (no args) show your list with indices
 
         Admins can remove any URL regardless of owner.
         """
-        is_slash = ctx.interaction is not None
+        ctx = await commands.Context.from_interaction(interaction)
+        is_slash = True
 
         if ctx.guild is None:
             embed = discord.Embed(
@@ -3917,7 +4059,7 @@ class RadioBot(commands.Cog, name="Music"):
 
         # No arg -> show their list
         if not target:
-            await ctx.invoke(self.myrequests)
+            await self.myrequests(interaction, user=None)
             return
 
         # Defer slash response while we touch disk / resolve titles.
@@ -4507,55 +4649,20 @@ class RadioBot(commands.Cog, name="Music"):
             on_timeout_callback=on_timeout_callback,
         )
 
-    @commands.hybrid_command(
+    @app_commands.command(
         name="autofill_saves",
         description="Manage your autofill liked songs (private message in channel)",
-        aliases=["mylikes"]
     )
-    async def autofill_saves(self, ctx: commands.Context) -> None:
+    @app_commands.guild_only()
+    async def autofill_saves(self, interaction: discord.Interaction) -> None:
         """Show and manage user's autofill liked songs as an ephemeral message."""
-        user = ctx.author
-        
-        # Check if we have an interaction (available for slash command invocations)
-        # Hybrid commands provide ctx.interaction when invoked as slash commands
-        interaction = getattr(ctx, 'interaction', None)
-        
-        if interaction is not None:
-            # Slash command invocation - send ephemeral response
-            view = self._create_autofill_saves_view(user, is_dm=False)
-            await interaction.response.send_message(
-                embed=view._build_embed(), 
-                view=view, 
-                ephemeral=True
-            )
-            view.message = await interaction.original_response()
-        else:
-            # Prefix command invocation - send DM to user (no public response)
-            try:
-                # Delete previous DM message if it exists
-                user_id = user.id
-                if user_id in self._autofill_dm_messages:
-                    old_msg = self._autofill_dm_messages[user_id]
-                    try:
-                        await old_msg.delete()
-                    except (discord.NotFound, discord.Forbidden, discord.HTTPException):
-                        # Message already deleted or we don't have permission - ignore
-                        pass
-                    finally:
-                        # Remove from tracking even if deletion failed
-                        del self._autofill_dm_messages[user_id]
-                
-                # Create view with timeout callback for DM cleanup
-                view = self._create_autofill_saves_view(user, is_dm=True)
-                
-                # Send new DM message
-                msg = await user.send(embed=view._build_embed(), view=view)
-                view.message = msg
-                # Track the new message
-                self._autofill_dm_messages[user_id] = msg
-            except (discord.Forbidden, Exception):
-                # User has DMs disabled or other error - silently fail (no public messages)
-                pass
+        view = self._create_autofill_saves_view(interaction.user, is_dm=False)
+        await interaction.response.send_message(
+            embed=view._build_embed(),
+            view=view,
+            ephemeral=True,
+        )
+        view.message = await interaction.original_response()
 
     @commands.has_permissions(administrator=True)
     @commands.command(name="autofill_health")
